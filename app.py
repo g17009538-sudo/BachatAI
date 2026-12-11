@@ -1,9 +1,22 @@
-import json
 import re
 import streamlit as st
-from google import genai
-from google.genai import types
 import streamlit.components.v1 as components
+
+# --- Safe Dual-SDK Import (Never crashes on ImportError) ---
+GENAI_MODE = None
+client = None
+legacy_model = None
+
+try:
+    from google import genai
+    from google.genai import types
+    GENAI_MODE = "new"
+except Exception:
+    try:
+        import google.generativeai as legacy_genai
+        GENAI_MODE = "legacy"
+    except Exception:
+        GENAI_MODE = "none"
 
 st.set_page_config(
     page_title="BachatAI - JARVIS Bargaining Agent",
@@ -71,7 +84,16 @@ try:
 except Exception:
     api_key = ""
 
-client = genai.Client(api_key=api_key) if api_key else None
+if api_key:
+    try:
+        if GENAI_MODE == "new":
+            client = genai.Client(api_key=api_key)
+        elif GENAI_MODE == "legacy":
+            legacy_genai.configure(api_key=api_key)
+            legacy_model = legacy_genai.GenerativeModel("gemini-2.5-flash")
+    except Exception:
+        client = None
+        legacy_model = None
 
 
 def get_lang_code(lang_choice: str) -> str:
@@ -83,7 +105,6 @@ def get_lang_code(lang_choice: str) -> str:
 
 
 def jarvis_live_console(ai_speak_text: str, lang_choice: str, nonce: int, auto_speak: bool):
-    """JARVIS-style live ear (Web Speech API) + live voice (SpeechSynthesis)."""
     clean_speak = re.sub(r"[*`#]", "", ai_speak_text).replace("'", "").replace('"', "").replace("\n", " ")[:500]
     lang_code = get_lang_code(lang_choice)
     auto_flag = "true" if auto_speak else "false"
@@ -226,7 +247,7 @@ def jarvis_live_console(ai_speak_text: str, lang_choice: str, nonce: int, auto_s
 
         rec.onend = function() {{
             btn.innerText = "🎙️ Bolna Shuru";
-            const textNow = finalTranscript.trim() || liveEl.innerText.replace(/^Sunai diya:\s*/i, "").trim();
+            const textNow = finalTranscript.trim() || liveEl.innerText.replace(/^Sunai diya:\\s*/i, "").trim();
             if (textNow && !sent) {{
                 pushToStreamlit(textNow);
             }}
@@ -284,12 +305,17 @@ Conversation so far:
 
 Shopkeeper just said: "{seller_text}"
 """
-    if client:
+    if GENAI_MODE == "new" and client is not None:
         try:
-            res = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=prompt,
-            )
+            res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+            out = (res.text or "").strip()
+            if out:
+                return out
+        except Exception:
+            pass
+    elif GENAI_MODE == "legacy" and legacy_model is not None:
+        try:
+            res = legacy_model.generate_content(prompt)
             out = (res.text or "").strip()
             if out:
                 return out
@@ -325,9 +351,6 @@ for k, v in defaults.items():
         st.session_state[k] = v
 
 
-# ==========================================
-# 1. INTRO SCREEN
-# ==========================================
 if st.session_state.step == "intro":
     st.markdown("""
     <div class="hero-box">
@@ -348,10 +371,6 @@ if st.session_state.step == "intro":
         st.session_state.step = "setup"
         st.rerun()
 
-
-# ==========================================
-# 2. DETAILS SETUP
-# ==========================================
 elif st.session_state.step == "setup":
     st.markdown("### 📝 Deal Details")
     st.session_state.product = st.text_input("Product Name", value=st.session_state.product)
@@ -384,10 +403,6 @@ elif st.session_state.step == "setup":
         st.session_state.step = "live"
         st.rerun()
 
-
-# ==========================================
-# 3. LIVE JARVIS CONVERSATION
-# ==========================================
 elif st.session_state.step == "live":
     st.markdown(f"### 🧠 {st.session_state.product} — Live Agent")
     st.caption(f"Target: ₹{st.session_state.target:,} • Max Budget: ₹{st.session_state.max_budget:,} • {st.session_state.strategy}")
@@ -401,7 +416,6 @@ elif st.session_state.step == "live":
     latest_ai = next((m["text"] for m in reversed(st.session_state.chat) if m["role"] == "ai"), "")
     jarvis_live_console(latest_ai, st.session_state.language, st.session_state.nonce, st.session_state.auto_speak)
 
-    # Bridge input populated automatically by live speech recognition (or typed manually)
     spoken_bridge = st.text_input(
         "Live Spoken / Backup Input",
         key=f"voice_bridge_{st.session_state.nonce}",
